@@ -106,7 +106,7 @@ class KlipperPopup(Gtk.Window):
 
         self.listbox = Gtk.ListBox()
         self.listbox.set_selection_mode(Gtk.SelectionMode.SINGLE)
-        self.listbox.set_activate_on_single_click(False)
+        self.listbox.set_activate_on_single_click(True)
         self.listbox.connect("row-activated", self._on_row_activated)
         scrolled.add(self.listbox)
 
