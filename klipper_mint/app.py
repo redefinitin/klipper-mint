@@ -5,12 +5,24 @@ import gi
 
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
-from gi.repository import Gdk, Gio, GLib, Gtk
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk
 
-from .history import ClipboardHistory
+from .history import ClipItem, ClipboardHistory, uri_to_display_path
 from .popup import KlipperPopup
 
 APP_ID = "org.cinnamon.KlipperMint"
+
+_TARGET_URI_LIST = 1
+_TARGET_GNOME_FILES = 2
+_TARGET_TEXT = 3
+
+_FILE_CLIPBOARD_TARGETS = [
+    Gtk.TargetEntry.new("text/uri-list", 0, _TARGET_URI_LIST),
+    Gtk.TargetEntry.new("x-special/gnome-copied-files", 0, _TARGET_GNOME_FILES),
+    Gtk.TargetEntry.new("UTF8_STRING", 0, _TARGET_TEXT),
+    Gtk.TargetEntry.new("text/plain", 0, _TARGET_TEXT),
+]
 
 
 class KlipperApp(Gtk.Application):
@@ -27,6 +39,7 @@ class KlipperApp(Gtk.Application):
         self.popup = None
         self._ignore_next_change = False
         self._indicator = None
+        self._active_file_uris = []
 
         self.add_main_option(
             "daemon",
@@ -53,12 +66,25 @@ class KlipperApp(Gtk.Application):
         self.clipboard.connect("owner-change", self._on_clipboard_owner_change)
 
         # Seed with current clipboard contents if any
+        self._capture_current_clipboard()
+
+        self.popup = KlipperPopup(self.history, self._set_clipboard_item)
+        self._setup_tray_icon()
+
+    def _capture_current_clipboard(self) -> None:
+        if self.clipboard.wait_is_uris_available():
+            uris = self.clipboard.wait_for_uris()
+            if uris:
+                self.history.add_files(uris)
+                return
+        if self.clipboard.wait_is_image_available():
+            pixbuf = self.clipboard.wait_for_image()
+            if pixbuf is not None:
+                self._save_pixbuf(pixbuf)
+                return
         text = self.clipboard.wait_for_text()
         if text:
             self.history.add(text)
-
-        self.popup = KlipperPopup(self.history, self._set_clipboard_text)
-        self._setup_tray_icon()
 
     def do_command_line(self, command_line) -> int:
         options = command_line.get_options_dict()
@@ -77,17 +103,75 @@ class KlipperApp(Gtk.Application):
         if self._ignore_next_change:
             self._ignore_next_change = False
             return
-        clipboard.request_text(self._on_text_received)
+        if clipboard.wait_is_uris_available():
+            clipboard.request_uris(self._on_uris_received)
+        elif clipboard.wait_is_image_available():
+            clipboard.request_image(self._on_image_received)
+        else:
+            clipboard.request_text(self._on_text_received)
+
+    def _on_uris_received(self, _clipboard, uris) -> None:
+        if uris:
+            self.history.add_files(list(uris))
+
+    def _on_image_received(self, _clipboard, pixbuf) -> None:
+        if pixbuf is not None:
+            self._save_pixbuf(pixbuf)
+
+    def _save_pixbuf(self, pixbuf: GdkPixbuf.Pixbuf) -> None:
+        ok, buf = pixbuf.save_to_bufferv("png", [], [])
+        if ok and buf:
+            self.history.add_image(
+                bytes(buf),
+                pixbuf.get_width(),
+                pixbuf.get_height(),
+            )
 
     def _on_text_received(self, _clipboard, text: str) -> None:
         if text:
             self.history.add(text)
 
-    def _set_clipboard_text(self, text: str) -> None:
+    def _get_file_clipboard_data(self, _clipboard, selection_data, info: int, uris) -> None:
+        if info == _TARGET_URI_LIST:
+            selection_data.set_uris(uris)
+        elif info == _TARGET_GNOME_FILES:
+            payload = ("copy\n" + "\n".join(uris)).encode("utf-8")
+            atom = Gdk.Atom.intern("x-special/gnome-copied-files", False)
+            selection_data.set(atom, 8, payload)
+        elif info == _TARGET_TEXT:
+            paths = "\n".join(uri_to_display_path(u) for u in uris)
+            selection_data.set_text(paths, -1)
+
+    def _clear_file_clipboard_data(self, _clipboard, _user_data) -> None:
+        self._active_file_uris = []
+
+    def _set_clipboard_item(self, item: ClipItem) -> None:
         self._ignore_next_change = True
-        self.clipboard.set_text(text, -1)
+        if item.kind == "files" and item.uris:
+            self._active_file_uris = list(item.uris)
+            self.clipboard.set_with_data(
+                _FILE_CLIPBOARD_TARGETS,
+                self._get_file_clipboard_data,
+                self._clear_file_clipboard_data,
+                self._active_file_uris,
+            )
+            self.history.promote(item)
+            return
+
+        if item.kind == "image" and item.image_path:
+            try:
+                pixbuf = GdkPixbuf.Pixbuf.new_from_file(item.image_path)
+            except GLib.Error:
+                self._ignore_next_change = False
+                return
+            self.clipboard.set_image(pixbuf)
+            self.clipboard.store()
+            self.history.promote(item)
+            return
+
+        self.clipboard.set_text(item.text, -1)
         self.clipboard.store()
-        self.history.add(text)
+        self.history.promote(item)
 
     def _setup_tray_icon(self) -> None:
         indicator_mod = None

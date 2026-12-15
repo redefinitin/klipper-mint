@@ -1,10 +1,12 @@
 """Klipper-style GTK3 popup window."""
 
+from pathlib import Path
 import gi
 
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
-from gi.repository import Gdk, GLib, Gtk, Pango
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Pango
 
 try:
     gi.require_version("GdkX11", "3.0")
@@ -12,7 +14,7 @@ try:
 except (ValueError, ImportError):
     GdkX11 = None
 
-from .history import ClipItem, ClipboardHistory
+from .history import ClipItem, ClipboardHistory, uri_to_display_path
 
 
 def _format_preview(text: str, max_len: int = 120) -> str:
@@ -180,6 +182,43 @@ class KlipperPopup(Gtk.Window):
         if first_row is not None and first_row.get_selectable():
             self.listbox.select_row(first_row)
 
+    def _build_row_leading(self, item: ClipItem):
+        """Return (optional leading Gtk.Widget, title_text, meta_text) for a row."""
+        if item.kind == "image":
+            thumb = None
+            if item.image_path:
+                try:
+                    pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(
+                        item.image_path, 40, 40, True
+                    )
+                    thumb = Gtk.Image.new_from_pixbuf(pixbuf)
+                except GLib.Error:
+                    thumb = None
+            if thumb is None:
+                thumb = Gtk.Image.new_from_icon_name(
+                    "image-x-generic-symbolic", Gtk.IconSize.LARGE_TOOLBAR
+                )
+            title = f"Image ({item.image_width}×{item.image_height})"
+            return thumb, title, "Image"
+
+        if item.kind == "files":
+            icon = Gtk.Image.new_from_icon_name(
+                "text-x-generic-symbolic", Gtk.IconSize.LARGE_TOOLBAR
+            )
+            paths = [uri_to_display_path(u) for u in item.uris]
+            names = [Path(p).name or p for p in paths]
+            if len(names) == 1:
+                title = names[0]
+                parent = str(Path(paths[0]).parent)
+                meta = parent if parent and parent != "." else "File"
+            else:
+                first = names[0] if names else "Files"
+                title = f"{len(names)} files: {first}, …"
+                meta = f"{len(names)} files"
+            return icon, title, meta
+
+        return None, _format_preview(item.text), f"{len(item.text)} chars"
+
     def _make_row(self, item: ClipItem) -> Gtk.ListBoxRow:
         row = Gtk.ListBoxRow()
         row.clip_item = item  # type: ignore[attr-defined]
@@ -187,47 +226,53 @@ class KlipperPopup(Gtk.Window):
         hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         hbox.get_style_context().add_class("klipper-row")
 
+        leading_widget, title_text, base_meta = self._build_row_leading(item)
+        if leading_widget is not None:
+            hbox.pack_start(leading_widget, False, False, 0)
+
         vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-        preview = Gtk.Label(label=_format_preview(item.text))
+        preview = Gtk.Label(label=title_text)
         preview.set_xalign(0)
         preview.set_ellipsize(Pango.EllipsizeMode.END)
-        preview.set_max_width_chars(50)
+        preview.set_max_width_chars(46 if leading_widget is not None else 50)
         vbox.pack_start(preview, False, False, 0)
 
-        meta_parts = [f"{len(item.text)} chars"]
+        meta_parts = [base_meta]
         if item.pinned:
             meta_parts.insert(0, "📌 Pinned")
         meta = Gtk.Label(label=" • ".join(meta_parts))
         meta.set_xalign(0)
+        meta.set_ellipsize(Pango.EllipsizeMode.END)
         meta.get_style_context().add_class("klipper-meta")
         vbox.pack_start(meta, False, False, 0)
 
         hbox.pack_start(vbox, True, True, 0)
 
+        item_key = item.key()
         pin_btn = Gtk.Button.new_from_icon_name(
             "starred-symbolic" if item.pinned else "non-starred-symbolic",
             Gtk.IconSize.MENU,
         )
         pin_btn.set_relief(Gtk.ReliefStyle.NONE)
         pin_btn.set_tooltip_text("Unpin" if item.pinned else "Pin")
-        pin_btn.connect("clicked", lambda _, t=item.text: self._toggle_pin(t))
+        pin_btn.connect("clicked", lambda _, k=item_key: self._toggle_pin(k))
         hbox.pack_end(pin_btn, False, False, 0)
 
         del_btn = Gtk.Button.new_from_icon_name("edit-delete-symbolic", Gtk.IconSize.MENU)
         del_btn.set_relief(Gtk.ReliefStyle.NONE)
         del_btn.set_tooltip_text("Remove")
-        del_btn.connect("clicked", lambda _, t=item.text: self._remove_item(t))
+        del_btn.connect("clicked", lambda _, k=item_key: self._remove_item(k))
         hbox.pack_end(del_btn, False, False, 0)
 
         row.add(hbox)
         return row
 
-    def _toggle_pin(self, text: str) -> None:
-        self.history.toggle_pin(text)
+    def _toggle_pin(self, item_key: str) -> None:
+        self.history.toggle_pin(item_key)
         self.refresh()
 
-    def _remove_item(self, text: str) -> None:
-        self.history.remove(text)
+    def _remove_item(self, item_key: str) -> None:
+        self.history.remove(item_key)
         self.refresh()
 
     def _on_clear_clicked(self, _btn) -> None:
@@ -245,7 +290,7 @@ class KlipperPopup(Gtk.Window):
 
     def _select_item(self, item: ClipItem) -> None:
         self.hide_popup()
-        self.on_select_callback(item.text)
+        self.on_select_callback(item)
 
     def _move_selection(self, delta: int) -> None:
         row = self.listbox.get_selected_row()
@@ -282,12 +327,12 @@ class KlipperPopup(Gtk.Window):
         if keyval == Gdk.KEY_Delete:
             row = self.listbox.get_selected_row()
             if row is not None and hasattr(row, "clip_item"):
-                self._remove_item(row.clip_item.text)
+                self._remove_item(row.clip_item.key())
                 return True
         if (state & Gdk.ModifierType.CONTROL_MASK) and keyval in (Gdk.KEY_p, Gdk.KEY_P):
             row = self.listbox.get_selected_row()
             if row is not None and hasattr(row, "clip_item"):
-                self._toggle_pin(row.clip_item.text)
+                self._toggle_pin(row.clip_item.key())
                 return True
         return False
 
